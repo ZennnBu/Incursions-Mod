@@ -1,13 +1,14 @@
 package dev.zennbu.incursions;
 
 import java.util.UUID;
-
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.Holder;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.clock.WorldClock;
+import net.minecraft.world.clock.WorldClocks;
 import net.minecraft.world.phys.Vec3;
 
 public final class IncursionController {
@@ -16,7 +17,7 @@ public final class IncursionController {
     private static int elapsedTicks;
     private static IncursionPhase phase = IncursionPhase.IDLE;
     private static UUID playerId;
-    private static long previousDayTime;
+    private static long previousClockTicks;
     private static float originalYaw;
     private static float originalPitch;
     private static boolean originalClientInvulnerability;
@@ -26,27 +27,28 @@ public final class IncursionController {
 
     public static boolean start(Minecraft client) {
         if (active || client.player == null || client.getSingleplayerServer() == null) return false;
-
         LocalPlayer player = client.player;
         MinecraftServer server = client.getSingleplayerServer();
-        ServerLevel overworld = server.overworld();
+        var overworld = server.overworld();
+        Holder.Reference<WorldClock> clock = overworld.registryAccess().getOrThrow(WorldClocks.OVERWORLD);
 
         active = true;
         phase = IncursionPhase.AWAKENING;
         phaseTicks = 0;
         elapsedTicks = 0;
         playerId = player.getUUID();
-        previousDayTime = overworld.getDayTime();
+        previousClockTicks = overworld.clockManager().getTotalTicks(clock);
         originalYaw = player.getYRot();
         originalPitch = player.getXRot();
         originalClientInvulnerability = player.getAbilities().invulnerable;
-
         ServerPlayer serverPlayer = server.getPlayerList().getPlayer(playerId);
         originalServerInvulnerability = serverPlayer != null && serverPlayer.getAbilities().invulnerable;
 
-        overworld.setDayTime(18000L);
+        // Minecraft 26.2 uses world clocks instead of the legacy day-time field.
+        overworld.clockManager().setTotalTicks(clock, previousClockTicks - (previousClockTicks % 24000L) + 18000L);
         player.getAbilities().invulnerable = true;
         IncursionVisuals.reset();
+        overlay(client, "§5[INCURSIONS] §dThe sky begins to change...");
         return true;
     }
 
@@ -62,36 +64,33 @@ public final class IncursionController {
             finish(client);
             return;
         }
-
         LocalPlayer player = client.player;
         elapsedTicks++;
         phaseTicks++;
-
-        // Keep movement and combat damage disabled for the entire cinematic.
         player.setDeltaMovement(Vec3.ZERO);
         player.setSprinting(false);
         player.getAbilities().invulnerable = true;
 
-        // Ease the camera upward and slightly around the original viewing direction.
-        float cameraEase = smoothStep(Math.min(1.0F, elapsedTicks / 100.0F));
-        player.setXRot(lerp(originalPitch, -48.0F, cameraEase));
-        player.setYRot(originalYaw + 22.0F * cameraEase);
-
+        float ease = smoothStep(Math.min(1.0F, elapsedTicks / 100.0F));
+        float yaw = originalYaw + 22.0F * ease;
+        float pitch = lerp(originalPitch, -48.0F, ease);
+        if (phase == IncursionPhase.COLLISION || phase == IncursionPhase.SHOCKWAVE) {
+            float impact = smoothStep(Math.min(1.0F, phaseTicks / 35.0F));
+            yaw += (float) Math.sin(phaseTicks * 0.035F) * 2.5F * impact;
+            pitch += (float) Math.sin(phaseTicks * 0.06F) * 1.2F * impact;
+        }
+        player.setYRot(yaw);
+        player.setXRot(pitch);
         IncursionVisuals.tick(client, phase, elapsedTicks, phaseTicks, originalYaw, originalPitch);
 
         if (elapsedTicks % 40 == 0) {
-            player.displayClientMessage(Component.literal("§5[INCURSIONS] §d" + phase.displayName()
-                + " §8• §7" + elapsedTicks / 20 + "s"), true);
+            overlay(client, "§5[INCURSIONS] §d" + phase.displayName() + " §8• §7" + elapsedTicks / 20 + "s");
         }
-
         if (phaseTicks >= phase.durationTicks()) {
             phaseTicks = 0;
             phase = phase.next();
-            if (phase == IncursionPhase.IDLE) {
-                finish(client);
-            } else if (phase == IncursionPhase.RESTORING) {
-                player.displayClientMessage(Component.literal("§5[INCURSIONS] §dThe shockwave fades..."), true);
-            }
+            if (phase == IncursionPhase.IDLE) finish(client);
+            else overlay(client, "§5[INCURSIONS] §d" + phase.displayName());
         }
     }
 
@@ -99,7 +98,6 @@ public final class IncursionController {
         if (!active || playerId == null) return;
         ServerPlayer player = server.getPlayerList().getPlayer(playerId);
         if (player == null) return;
-
         player.getAbilities().invulnerable = true;
         player.onUpdateAbilities();
         player.setDeltaMovement(Vec3.ZERO);
@@ -109,7 +107,9 @@ public final class IncursionController {
     private static void finish(Minecraft client) {
         MinecraftServer server = client.getSingleplayerServer();
         if (server != null) {
-            server.overworld().setDayTime(previousDayTime);
+            var overworld = server.overworld();
+            Holder.Reference<WorldClock> clock = overworld.registryAccess().getOrThrow(WorldClocks.OVERWORLD);
+            overworld.clockManager().setTotalTicks(clock, previousClockTicks);
             if (playerId != null) {
                 ServerPlayer serverPlayer = server.getPlayerList().getPlayer(playerId);
                 if (serverPlayer != null) {
@@ -118,21 +118,23 @@ public final class IncursionController {
                 }
             }
         }
-
         if (client.player != null) {
             client.player.getAbilities().invulnerable = originalClientInvulnerability;
             client.player.setYRot(originalYaw);
             client.player.setXRot(originalPitch);
             client.player.setDeltaMovement(Vec3.ZERO);
-            client.player.displayClientMessage(Component.literal("§5[INCURSIONS] §dReality restored. You are free to move."), true);
+            overlay(client, "§5[INCURSIONS] §dReality restored. You are free to move.");
         }
-
         IncursionVisuals.reset();
         active = false;
         phase = IncursionPhase.IDLE;
         phaseTicks = 0;
         elapsedTicks = 0;
         playerId = null;
+    }
+
+    private static void overlay(Minecraft client, String message) {
+        if (client.gui != null) client.gui.hud.setOverlayMessage(Component.literal(message), false);
     }
 
     private static float lerp(float from, float to, float amount) {
