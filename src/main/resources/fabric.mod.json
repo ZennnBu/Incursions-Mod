@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "incursions",
+  "version": "${version}",
+  "name": "Incursions",
+  "description": "A manually triggered cosmic incursion cinematic for single-player worlds.",
+  "authors": ["Zennbu"],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": { "main": ["dev.zennbu.incursions.IncursionsMod"] },
+  "depends": {
+    "fabricloader": ">=0.19.3",
+    "minecraft": "~26.2",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}
